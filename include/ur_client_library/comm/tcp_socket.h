@@ -21,6 +21,7 @@
 #pragma once
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <string>
 #include <memory>
 
@@ -47,19 +48,47 @@ enum class SocketState
 const std::string& socketStateToString(SocketState state);
 
 /*!
+ * \brief Converts a duration into a timeval as used for socket timeouts.
+ *
+ * \param duration Duration to convert, keeps microsecond precision
+ *
+ * \returns The duration split into seconds and microseconds
+ */
+timeval toTimeval(const std::chrono::microseconds duration);
+
+/*!
  * \brief Class for TCP socket abstraction
  */
 class TCPSocket
 {
 private:
+  using StateGeneration = uint64_t;
+  static constexpr StateGeneration STATE_MASK = 0xff;
+  static constexpr StateGeneration GENERATION_INCREMENT = STATE_MASK + 1;
+
   UniqueFd socket_fd_;
-  std::atomic<SocketState> state_;
+  // State and connection generation share one atomic value. This lets a read that failed on an
+  // old connection change only that connection's state, rather than a newly reconnected socket.
+  std::atomic<StateGeneration> state_generation_;
   std::atomic<SocketState> target_state_;
   std::chrono::milliseconds reconnection_time_;
   bool reconnection_time_modified_deprecated_ = false;
   std::atomic<std::chrono::milliseconds> connect_timeout_;
 
   void setupOptions();
+  static constexpr StateGeneration makeStateGeneration(SocketState state, StateGeneration generation = 0)
+  {
+    return (generation & ~STATE_MASK) | static_cast<StateGeneration>(state);
+  }
+  static constexpr SocketState stateFrom(StateGeneration state_generation)
+  {
+    return static_cast<SocketState>(state_generation & STATE_MASK);
+  }
+  void setState(SocketState state);
+  // Moves the state to Connecting with a new connection generation and stores that value in
+  // connection_attempt. Returns false without a state change if a deliberate disconnect() is in
+  // effect. In that case, connection_attempt holds the current value, which is not Connecting.
+  bool startConnectionAttempt(StateGeneration& connection_attempt);
 
   // Performs an interruptible, non-blocking connect on an already-created socket.
   // Polls in short slices so that a concurrent disconnect() aborts the attempt
@@ -69,17 +98,39 @@ private:
                          const std::chrono::steady_clock::time_point deadline, bool& timed_out);
 
   bool setupInternal(const std::string& host, const int port, const size_t max_num_tries,
-                     const std::chrono::milliseconds reconnection_time);
+                     const std::chrono::milliseconds reconnection_time, StateGeneration& connection_attempt);
+
+  // Restores a receive timeout saved by ScopedReceiveTimeout. nullptr means that no timeout was set. Neither allocates
+  // nor logs, as it runs inside a destructor.
+  void restoreReceiveTimeout(std::unique_ptr<timeval> timeout) noexcept;
+
+  // Applies recv_timeout_ to the open socket. Ignores errors instead of logging them, so it is safe in a destructor.
+  void applyReceiveTimeoutSilently() noexcept;
 
 protected:
   /*!
-   * \brief Atomically moves state_ to `desired`, unless a deliberate disconnect() is in effect.
+   * \brief Atomically moves the target state to `desired`, unless a deliberate disconnect() is in effect.
    *
-   * Returns true if the state was set, false if a deliberate stop is
-   * active (in which case state_ is left untouched). This is how the connect/retry machinery
-   * updates its in-progress state without ever clobbering a teardown signal.
+   * Returns true if the target state was set, false if a deliberate stop is
+   * active (in which case the target state is left untouched). This is how the connect/retry machinery
+   * updates its in-progress target without ever clobbering a teardown signal.
    */
   bool setTargetStateUnlessStopRequested(SocketState desired);
+
+  /*!
+   * \brief Receives data from the socket. read() calls this for each receive.
+   *
+   * The default implementation calls the platform's recv(). Derived classes can override this,
+   * for example to control in a test when a receive returns and what it returns.
+   *
+   * \param socket_fd Socket to receive from
+   * \param buf Buffer to store the received data in
+   * \param buf_len Size of the buffer in bytes
+   *
+   * \returns The number of received bytes, 0 if the peer closed the connection, or -1 on an
+   * error. On an error, errno (WSAGetLastError() on Windows) gives the cause.
+   */
+  virtual ssize_t receive(socket_t socket_fd, uint8_t* buf, const size_t buf_len);
 
   /*!
    * \brief Query whether there has been a deliberate disconnect() request.
@@ -116,6 +167,36 @@ protected:
   std::unique_ptr<timeval> recv_timeout_;
 
 public:
+  /*!
+   * \brief Changes the receive timeout of a TCPSocket while it exists and restores the previous one afterwards.
+   *
+   * Usually created with temporaryReceiveTimeout(). The previous timeout is restored when the guard goes out of
+   * scope, including when an exception is thrown. If no receive timeout was set before, the socket has no receive
+   * timeout again afterwards.
+   *
+   * The guard must not outlive the socket it was created for.
+   */
+  class ScopedReceiveTimeout
+  {
+  public:
+    /*!
+     * \brief Sets \p timeout as the receive timeout of \p socket until the guard is destroyed.
+     *
+     * \param socket Socket whose receive timeout is changed
+     * \param timeout Receive timeout to use while the guard exists. 0 means no receive timeout.
+     */
+    ScopedReceiveTimeout(TCPSocket& socket, const timeval& timeout);
+    ScopedReceiveTimeout(ScopedReceiveTimeout&& other) noexcept;
+    ScopedReceiveTimeout(const ScopedReceiveTimeout&) = delete;
+    ScopedReceiveTimeout& operator=(const ScopedReceiveTimeout&) = delete;
+    ScopedReceiveTimeout& operator=(ScopedReceiveTimeout&&) = delete;
+    ~ScopedReceiveTimeout();
+
+  private:
+    TCPSocket* socket_;
+    std::unique_ptr<timeval> previous_;
+  };
+
   static constexpr std::chrono::milliseconds DEFAULT_RECONNECTION_TIME{ 10000 };
   /*!
    * \brief Creates a TCPSocket object
@@ -130,7 +211,7 @@ public:
    */
   SocketState getState()
   {
-    return state_;
+    return stateFrom(state_generation_.load());
   }
 
   /*!
@@ -250,6 +331,35 @@ public:
    * receive timeout, so a read blocks until data arrives or the connection closes.
    */
   timeval getReceiveTimeout() const;
+
+  /*!
+   * \brief Sets a receive timeout that only lasts as long as the returned guard exists.
+   *
+   * Use this for single requests that need a different timeout than usual, e.g. a command that takes a long time to
+   * complete. The previous timeout is restored when the guard goes out of scope, also when an exception is thrown.
+   *
+   * \code
+   * {
+   *   auto timeout_guard = socket.temporaryReceiveTimeout(timeval{ 180, 0 });
+   *   // reads in here use the 180 s timeout
+   * }
+   * // the previous timeout is active again
+   * \endcode
+   *
+   * \param timeout Receive timeout to use while the guard exists. 0 means no receive timeout.
+   *
+   * \returns A guard that restores the previous timeout when it is destroyed
+   */
+  [[nodiscard]] ScopedReceiveTimeout temporaryReceiveTimeout(const timeval& timeout);
+
+  /*!
+   * \brief Sets a receive timeout that only lasts as long as the returned guard exists.
+   *
+   * \param timeout Receive timeout to use while the guard exists. 0 means no receive timeout.
+   *
+   * \returns A guard that restores the previous timeout when it is destroyed
+   */
+  [[nodiscard]] ScopedReceiveTimeout temporaryReceiveTimeout(const std::chrono::microseconds timeout);
 
   /*!
    * \brief Sets the maximum duration of a single connection attempt.
