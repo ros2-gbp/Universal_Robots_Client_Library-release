@@ -35,11 +35,11 @@ namespace urcl
 {
 namespace rtde_interface
 {
-const std::vector<std::string> RTDEWriter::g_preallocated_input_bit_register_keys =
+const std::vector<std::string> RTDEWriter::PREALLOCATED_INPUT_BIT_REGISTER_KEYS =
     RTDEWriter::initializePreallocatedKeys("input_bit_register_", 128);
-const std::vector<std::string> RTDEWriter::g_preallocated_input_int_register_keys =
+const std::vector<std::string> RTDEWriter::PREALLOCATED_INPUT_INT_REGISTER_KEYS =
     RTDEWriter::initializePreallocatedKeys("input_int_register_", 48);
-const std::vector<std::string> RTDEWriter::g_preallocated_input_double_register_keys =
+const std::vector<std::string> RTDEWriter::PREALLOCATED_INPUT_DOUBLE_REGISTER_KEYS =
     RTDEWriter::initializePreallocatedKeys("input_double_register_", 48);
 
 const std::vector<std::string> RTDEWriter::initializePreallocatedKeys(const std::string& prefix, const size_t size)
@@ -175,6 +175,8 @@ void RTDEWriter::init(uint8_t recipe_id)
     }
     data_buffer0_->setRecipeID(recipe_id);
     data_buffer1_->setRecipeID(recipe_id);
+    data_buffer0_->initEmpty();
+    data_buffer1_->initEmpty();
     current_store_buffer_ = data_buffer0_;
     current_send_buffer_ = data_buffer1_;
     recipe_id_ = recipe_id;
@@ -205,11 +207,15 @@ void RTDEWriter::run()
       if (new_data_available_.load() && running_.load())
       {
         std::swap(current_store_buffer_, current_send_buffer_);
+        // The new store buffer still holds the data from two sends ago. Bring it up to date, so
+        // that every field keeps its last written value. Masks only apply to the package that
+        // set them, so they are cleared in the new store buffer.
+        current_store_buffer_->copyFrom(*current_send_buffer_);
+        resetMasks(current_store_buffer_);
         new_data_available_ = false;
         lock.unlock();
         size = current_send_buffer_->serializePackage(buffer);
         stream_->write(buffer, size, written);
-        resetMasks(current_send_buffer_);
       }
       else
       {
@@ -485,7 +491,7 @@ bool RTDEWriter::sendInputBitRegister(uint32_t register_id, bool value)
   {
     return false;
   }
-  bool success = current_store_buffer_->setData(g_preallocated_input_bit_register_keys[register_id], value);
+  bool success = current_store_buffer_->setData(PREALLOCATED_INPUT_BIT_REGISTER_KEYS[register_id], value);
   if (success)
   {
     markStorageToBeSent();
@@ -509,7 +515,7 @@ bool RTDEWriter::sendInputIntRegister(uint32_t register_id, int32_t value)
   {
     return false;
   }
-  bool success = current_store_buffer_->setData(g_preallocated_input_int_register_keys[register_id], value);
+  bool success = current_store_buffer_->setData(PREALLOCATED_INPUT_INT_REGISTER_KEYS[register_id], value);
   if (success)
   {
     markStorageToBeSent();
@@ -533,7 +539,7 @@ bool RTDEWriter::sendInputDoubleRegister(uint32_t register_id, double value)
   {
     return false;
   }
-  bool success = current_store_buffer_->setData(g_preallocated_input_double_register_keys[register_id], value);
+  bool success = current_store_buffer_->setData(PREALLOCATED_INPUT_DOUBLE_REGISTER_KEYS[register_id], value);
   if (success)
   {
     markStorageToBeSent();
