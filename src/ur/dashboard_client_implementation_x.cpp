@@ -55,6 +55,7 @@ static int mkstemp(char* templ)
 #endif
 
 #include "ur_client_library/ur/version_information.h"
+#include <ur_client_library/comm/tcp_socket.h>
 #include <ur_client_library/exceptions.h>
 #include <ur_client_library/helpers.h>
 #include <ur_client_library/log.h>
@@ -90,6 +91,20 @@ json parseRobotApiJson(const std::string& body)
   {
     throw urcl::UrException(std::string("Failed to parse Robot API JSON response: ") + e.what());
   }
+}
+
+// Read an optional, nullable field from a JSON object. Returns default_value when the key is
+// missing or its value is null. Works on a const object: the const operator[] must not be used
+// for a key that may be missing, as that is undefined behavior.
+template <typename T>
+T getNullableField(const json& object, const std::string& key, const T& default_value)
+{
+  const auto it = object.find(key);
+  if (it == object.end() || it->is_null())
+  {
+    return default_value;
+  }
+  return it->get<T>();
 }
 
 bool containsPathSeparatorOrControlChar(const std::string& name)
@@ -189,6 +204,31 @@ bool isPayloadProgramExport(const std::string& body, const std::string& expected
   }
   return true;
 }
+
+// Sets the read timeout of a dashboard client while it exists and restores the configured one afterwards, also when
+// a request throws.
+class ScopedDashboardReceiveTimeout
+{
+public:
+  ScopedDashboardReceiveTimeout(urcl::DashboardClientImpl& client, const std::chrono::duration<double> timeout)
+    : client_(client), previous_(client.getConfiguredReceiveTimeout())
+  {
+    // Go via microseconds (the smallest unit timeval can represent) to keep sub-second precision.
+    client_.setReceiveTimeout(urcl::comm::toTimeval(std::chrono::duration_cast<std::chrono::microseconds>(timeout)));
+  }
+
+  ~ScopedDashboardReceiveTimeout()
+  {
+    client_.setReceiveTimeout(previous_);
+  }
+
+  ScopedDashboardReceiveTimeout(const ScopedDashboardReceiveTimeout&) = delete;
+  ScopedDashboardReceiveTimeout& operator=(const ScopedDashboardReceiveTimeout&) = delete;
+
+private:
+  urcl::DashboardClientImpl& client_;
+  timeval previous_;
+};
 }  // namespace
 
 namespace urcl
@@ -437,32 +477,9 @@ DashboardResponse DashboardClientImplX::commandPowerOff()
 DashboardResponse DashboardClientImplX::commandPowerOn(const std::chrono::duration<double> timeout)
 {
   // commandPowerOn can take significantly longer than steady-state dashboard calls (the robot
-  // boots, runs self-checks, etc.). Bump the read timeout to the caller-supplied value for the
-  // duration of the PUT, then restore — using the same save-bump-restore pattern as connect().
-  // The restore must run on every exit, including exceptions from inside put(), hence the
-  // catch(...) rethrow guard.
-  timeval configured_tv = getConfiguredReceiveTimeout();
-  // Preserve sub-second precision: duration_cast<seconds> truncates fractional values,
-  // so go via microseconds (the smallest unit timeval can represent) and split.
-  const auto pwron_us = std::chrono::duration_cast<std::chrono::microseconds>(timeout);
-  timeval pwron_tv;
-  pwron_tv.tv_sec = static_cast<long>(pwron_us.count() / 1'000'000);
-  pwron_tv.tv_usec = static_cast<long>(pwron_us.count() % 1'000'000);
-  setReceiveTimeout(pwron_tv);
-
-  DashboardResponse response;
-  try
-  {
-    response = put("/robotstate/v1/state", R"({"action": "POWER_ON"})");
-  }
-  catch (...)
-  {
-    setReceiveTimeout(configured_tv);
-    throw;
-  }
-
-  setReceiveTimeout(configured_tv);
-  return response;
+  // boots, runs self-checks, etc.). Use the caller-supplied read timeout for the duration of the PUT.
+  const ScopedDashboardReceiveTimeout timeout_guard(*this, timeout);
+  return put("/robotstate/v1/state", R"({"action": "POWER_ON"})");
 }
 
 DashboardResponse DashboardClientImplX::commandBrakeRelease()
@@ -736,31 +753,9 @@ DashboardResponse DashboardClientImplX::commandGenerateFlightReport([[maybe_unus
   {
     URCL_LOG_WARN("The report_type parameter is not used in the PolyScope X Robot API. Ignoring it.");
   }
-  auto timeout = std::chrono::seconds(30);  // Default timeout for generating flight report
-
-  timeval configured_tv = getConfiguredReceiveTimeout();
-  // Preserve sub-second precision: duration_cast<seconds> truncates fractional values,
-  // so go via microseconds (the smallest unit timeval can represent) and split.
-  const auto pwron_us = std::chrono::duration_cast<std::chrono::microseconds>(timeout);
-  timeval flightreport_tv;
-  flightreport_tv.tv_sec = static_cast<long>(pwron_us.count() / 1'000'000);
-  flightreport_tv.tv_usec = static_cast<long>(pwron_us.count() % 1'000'000);
-  setReceiveTimeout(flightreport_tv);
-  const std::string endpoint = g_command_list["generate_flight_report"].endpoint;
-
-  DashboardResponse response;
-  try
-  {
-    response = post(endpoint, "");
-  }
-  catch (...)
-  {
-    setReceiveTimeout(configured_tv);
-    throw;
-  }
-
-  setReceiveTimeout(configured_tv);
-  return response;
+  // Generating a flight report takes longer than steady-state dashboard calls.
+  const ScopedDashboardReceiveTimeout timeout_guard(*this, std::chrono::seconds(30));
+  return post(g_command_list["generate_flight_report"].endpoint, "");
 }
 
 DashboardResponse DashboardClientImplX::commandDownloadSupportFiles(const std::string& save_path)
@@ -900,44 +895,24 @@ DashboardResponse DashboardClientImplX::commandGetProgramList()
   }
   auto json_data = parseRobotApiJson(response.message);
   std::vector<ProgramInformation> programs;
-  for (auto prog : json_data["programs"])
+  try
   {
-    // The Robot API schema declares every field of ProgramInformation except
-    // "name" as nullable, so each of them has to be read defensively. Reading
-    // a null directly into the constructor's std::string / unsigned int
-    // parameters throws a json type_error and fails the whole query.
-    unsigned int created = 0;
-    if (!prog["createdDate"].is_null())
+    for (const auto& prog : json_data["programs"])
     {
-      created = static_cast<unsigned int>(prog["createdDate"]);
-    }
+      const auto created = getNullableField<unsigned int>(prog, "createdDate", 0);
+      const auto last_modified = getNullableField<unsigned int>(prog, "lastModifiedDate", 0);
+      const auto last_saved = getNullableField<unsigned int>(prog, "lastSavedDate", 0);
+      const auto description = getNullableField<std::string>(prog, "description", "");
+      const auto program_state = getNullableField<std::string>(prog, "programState", "");
 
-    unsigned int last_modified = 0;
-    if (!prog["lastModifiedDate"].is_null())
-    {
-      last_modified = static_cast<unsigned int>(prog["lastModifiedDate"]);
+      ProgramInformation pi(created, description, last_modified, last_saved, prog.at("name").get<std::string>(),
+                            program_state);
+      programs.push_back(pi);
     }
-
-    unsigned int last_saved = 0;
-    if (!prog["lastSavedDate"].is_null())
-    {
-      last_saved = static_cast<unsigned int>(prog["lastSavedDate"]);
-    }
-
-    std::string description;
-    if (!prog["description"].is_null())
-    {
-      description = prog["description"];
-    }
-
-    std::string program_state;
-    if (!prog["programState"].is_null())
-    {
-      program_state = prog["programState"];
-    }
-
-    ProgramInformation pi(created, description, last_modified, last_saved, prog["name"], program_state);
-    programs.push_back(pi);
+  }
+  catch (const json::exception& e)
+  {
+    throw UrException(std::string("Received invalid program list from Robot API: ") + e.what());
   }
   response.data["programs"] = programs;
   return response;
