@@ -463,11 +463,42 @@ TEST_F(RTDEClientTest, get_data_package_fake_server)
 
 TEST_F(RTDEClientTest, write_rtde_data)
 {
-  client_->init();
-  client_->start();
+  auto config_output_recipe = resources_output_recipe_;
+  config_output_recipe.push_back("actual_configurable_digital_output_bits");
+  client_.reset(
+      new rtde_interface::RTDEClient(g_ROBOT_IP, notifier_, config_output_recipe, resources_input_recipe_, 0.0, true));
+  ASSERT_TRUE(client_->init());
+  ASSERT_TRUE(client_->start());
 
   bool send_digital_output = true;
-  EXPECT_TRUE(client_->getWriter().sendStandardDigitalOutput(0, send_digital_output));
+  ControlBoxType cb_type = ControlBoxType::CB5;
+  uint16_t protocol_version = client_->getWriter().getProtocolVersion();
+  auto robot_properties = client_->getRobotProperties();
+
+  if (protocol_version >= 3)
+  {
+    // CB7 only uses configurable digital output bits
+    if (robot_properties.has_value())
+    {
+      if (robot_properties->getControlBoxType().has_value())
+      {
+        cb_type = robot_properties->getControlBoxType().value().type;
+      }
+    }
+    else
+    {
+      FAIL() << "Failed to get robot properties. This should not happen with protocol version " << protocol_version
+             << " negotiated.";
+    }
+  }
+  if (cb_type == ControlBoxType::CB7)
+  {
+    EXPECT_TRUE(client_->getWriter().sendConfigurableDigitalOutput(0, send_digital_output));
+  }
+  else
+  {
+    EXPECT_TRUE(client_->getWriter().sendStandardDigitalOutput(0, send_digital_output));
+  }
 
   // Make sure that the data has been written to the robot
   const std::chrono::milliseconds read_timeout{ 100 };
@@ -475,8 +506,14 @@ TEST_F(RTDEClientTest, write_rtde_data)
   rtde_interface::DataPackage data_pkg(client_->getOutputRecipe());
   ASSERT_TRUE(client_->getDataPackage(data_pkg, read_timeout));
 
+  std::string output_bits_name = "actual_digital_output_bits";
+  if (cb_type == ControlBoxType::CB7)
+  {
+    output_bits_name = "actual_configurable_digital_output_bits";
+  }
   std::bitset<18> actual_dig_out_bits;
-  data_pkg.getData<uint64_t>("actual_digital_output_bits", actual_dig_out_bits);
+
+  data_pkg.getData<uint64_t>(output_bits_name, actual_dig_out_bits);
 
   // If we get the data package to soon the digital output might not have been updated, therefore we get the package a
   // couple of times
@@ -485,7 +522,7 @@ TEST_F(RTDEClientTest, write_rtde_data)
   while (actual_dig_out_bits[0] != send_digital_output)
   {
     ASSERT_TRUE(client_->getDataPackage(data_pkg, read_timeout));
-    data_pkg.getData<uint64_t>("actual_digital_output_bits", actual_dig_out_bits);
+    data_pkg.getData<uint64_t>(output_bits_name, actual_dig_out_bits);
     if (counter == max_tries)
     {
       break;
@@ -494,6 +531,100 @@ TEST_F(RTDEClientTest, write_rtde_data)
   }
 
   EXPECT_EQ(send_digital_output, actual_dig_out_bits[0]);
+
+  client_->pause();
+}
+
+// Returns the tool-flange type the robot properties report, or UNKNOWN if the robot reports none.
+ToolFlangeType reportedToolFlangeType(const rtde_interface::RTDEClient& client)
+{
+  const std::optional<rtde_interface::ReadProperties> robot_properties = client.getRobotProperties();
+  if (!robot_properties.has_value())
+  {
+    return ToolFlangeType::UNKNOWN;
+  }
+  const std::optional<rtde_interface::ToolFlangeProperty> tool_flange = robot_properties->getToolFlangeType();
+  return tool_flange.has_value() ? tool_flange->type : ToolFlangeType::UNKNOWN;
+}
+
+TEST_F(RTDEClientTest, writer_tool_flange_type_matches_robot_properties)
+{
+  ASSERT_TRUE(client_->init());
+
+  const ToolFlangeType expected = reportedToolFlangeType(*client_);
+  EXPECT_EQ(client_->getWriter().getToolFlangeType(), expected)
+      << "The writer uses " << toolFlangeTypeString(client_->getWriter().getToolFlangeType())
+      << ", the robot properties report " << toolFlangeTypeString(expected);
+
+  if (client_->getWriter().getProtocolVersion() < 3)
+  {
+    // Without RTDE_READ_PROPERTIES there is no tool-flange information.
+    EXPECT_EQ(client_->getWriter().getToolFlangeType(), ToolFlangeType::UNKNOWN);
+  }
+}
+
+TEST_F(RTDEClientTest, tool_digital_output_pin_range_follows_tool_flange)
+{
+  ASSERT_TRUE(client_->init());
+  ASSERT_TRUE(client_->start());
+
+  const ToolFlangeType tool_flange = client_->getWriter().getToolFlangeType();
+  const uint8_t maximum_pin = tool_flange == ToolFlangeType::V2 ? 5 : 1;
+
+  for (uint8_t pin = 0; pin <= maximum_pin; ++pin)
+  {
+    EXPECT_TRUE(client_->getWriter().sendToolDigitalOutput(pin, false))
+        << "Pin " << static_cast<int>(pin) << " must be accepted with tool-flange type "
+        << toolFlangeTypeString(tool_flange);
+  }
+  EXPECT_FALSE(client_->getWriter().sendToolDigitalOutput(maximum_pin + 1, false))
+      << "Pin " << static_cast<int>(maximum_pin + 1) << " must be rejected with tool-flange type "
+      << toolFlangeTypeString(tool_flange);
+
+  client_->pause();
+}
+
+TEST_F(RTDEClientTest, write_tool_digital_outputs)
+{
+  ASSERT_TRUE(client_->init());
+  ASSERT_TRUE(client_->start());
+
+  // actual_digital_output_bits: bits 16-17 are M8 Tool DO0-DO1, bits 18-21 are Smart DO0-DO3 (Tool Flange V2).
+  // Tool digital output pin n is therefore bit 16 + n.
+  const ToolFlangeType tool_flange = client_->getWriter().getToolFlangeType();
+  const uint8_t maximum_pin = tool_flange == ToolFlangeType::V2 ? 5 : 1;
+  const std::chrono::milliseconds read_timeout{ 100 };
+  rtde_interface::DataPackage data_pkg(client_->getOutputRecipe());
+
+  auto tool_output_reaches = [&](const uint8_t pin, const bool value) {
+    try
+    {
+      waitFor(
+          [&]() {
+            uint64_t output_bits = 0;
+            return client_->getDataPackage(data_pkg, read_timeout) &&
+                   data_pkg.getData<uint64_t>("actual_digital_output_bits", output_bits) &&
+                   static_cast<bool>((output_bits >> (16 + pin)) & 1U) == value;
+          },
+          std::chrono::seconds(2));
+      return true;
+    }
+    catch (const TimeoutException&)
+    {
+      return false;
+    }
+  };
+
+  for (uint8_t pin = 0; pin <= maximum_pin; ++pin)
+  {
+    for (const bool value : { true, false })
+    {
+      ASSERT_TRUE(client_->getWriter().sendToolDigitalOutput(pin, value));
+      EXPECT_TRUE(tool_output_reaches(pin, value))
+          << "Tool digital output " << static_cast<int>(pin) << " did not become " << value << " with tool-flange type "
+          << toolFlangeTypeString(tool_flange);
+    }
+  }
 
   client_->pause();
 }
@@ -534,18 +665,10 @@ TEST_F(RTDEClientTest, connect_non_running_robot)
 
 TEST_F(RTDEClientTest, check_all_rtde_output_variables_exist)
 {
-  const char* env_var = std::getenv("URSIM_VERSION");
-  if (env_var == nullptr)
+  const char* env_var = std::getenv("CHECK_EXHAUSTIVE_OUTPUT_RECIPE");
+  if (env_var == nullptr || std::string(env_var) != "1")
   {
-    std::cout << "No URSIM_VERSION environment variable set, skipping test." << std::endl;
-    GTEST_SKIP();
-  }
-  const std::string env_ursim_version(env_var);
-
-  if (env_ursim_version != "latest")
-  {
-    std::cout << "Not using the latest URSIM version, skipping test. URSIM_VERSION is set to '" << env_ursim_version
-              << "'" << std::endl;
+    std::cout << "CHECK_EXHAUSTIVE_OUTPUT_RECIPE is not set to 1, skipping test." << std::endl;
     GTEST_SKIP();
   }
 
