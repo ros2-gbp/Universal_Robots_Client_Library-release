@@ -33,6 +33,7 @@
 #include "ur_client_library/helpers.h"
 #include <algorithm>
 #include <chrono>
+#include <optional>
 #include <string>
 #include <system_error>
 
@@ -52,44 +53,20 @@ namespace
   throw UrException(ss.str());
 }
 
-// Raises a socket's receive timeout to at least the given one while it exists and then restores the previous
-// timeout. A socket without a timeout keeps waiting until data arrives.
-class ScopedMinimumReceiveTimeout
+// Raises a socket's receive timeout to at least the given one while the returned guard exists. A socket without a
+// timeout keeps waiting until data arrives, so its timeout is left untouched.
+std::optional<comm::TCPSocket::ScopedReceiveTimeout> raiseReceiveTimeout(comm::TCPSocket& socket,
+                                                                         const std::chrono::microseconds minimum)
 {
-public:
-  ScopedMinimumReceiveTimeout(comm::TCPSocket& socket, const std::chrono::microseconds minimum)
-    : socket_(socket), previous_(socket.getReceiveTimeout())
+  const timeval current = socket.getReceiveTimeout();
+  const std::chrono::microseconds previous =
+      std::chrono::seconds(current.tv_sec) + std::chrono::microseconds(current.tv_usec);
+  if (previous == std::chrono::microseconds::zero() || previous >= minimum)
   {
-    const std::chrono::microseconds previous =
-        std::chrono::seconds(previous_.tv_sec) + std::chrono::microseconds(previous_.tv_usec);
-    if (previous == std::chrono::microseconds::zero() || previous >= minimum)
-    {
-      return;
-    }
-    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(minimum);
-    timeval timeout;
-    timeout.tv_sec = static_cast<decltype(timeout.tv_sec)>(seconds.count());
-    timeout.tv_usec = static_cast<decltype(timeout.tv_usec)>((minimum - seconds).count());
-    socket_.setReceiveTimeout(timeout);
-    raised_ = true;
+    return std::nullopt;
   }
-
-  ~ScopedMinimumReceiveTimeout()
-  {
-    if (raised_)
-    {
-      socket_.setReceiveTimeout(previous_);
-    }
-  }
-
-  ScopedMinimumReceiveTimeout(const ScopedMinimumReceiveTimeout&) = delete;
-  ScopedMinimumReceiveTimeout& operator=(const ScopedMinimumReceiveTimeout&) = delete;
-
-private:
-  comm::TCPSocket& socket_;
-  timeval previous_;
-  bool raised_ = false;
-};
+  return socket.temporaryReceiveTimeout(minimum);
+}
 }  // namespace
 
 // The pre-allocated package gets its storage here, but the field types are only known once the
@@ -708,7 +685,7 @@ bool RTDEClient::isRobotBooted()
   constexpr std::chrono::milliseconds margin{ 100 };
   const auto two_periods =
       std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::duration<double>(2.0 / target_frequency_));
-  ScopedMinimumReceiveTimeout boot_data_timeout(stream_, two_periods + margin);
+  const auto boot_data_timeout = raiseReceiveTimeout(stream_, two_periods + margin);
 
   while (timestamp < 40 && reading_count < target_frequency_ * 2)
   {
@@ -922,15 +899,15 @@ std::unique_ptr<rtde_interface::DataPackage> RTDEClient::getDataPackage(std::chr
   // path does not take. Read into a package owned by this call instead.
   std::unique_ptr<rtde_interface::DataPackage> data_package;
   {
-    // data_buffer0_ is only swapped under read_mutex_, and it already has the negotiated layout, so
-    // copying it gives a package that the read below can fill in without repairing it first.
+    // data_buffer0_ is only swapped under read_mutex_ and has the negotiated layout, so the read below
+    // can fill a copy without repairing it. It is kept after background reading stops, so check the flag.
     std::lock_guard<std::mutex> lock(read_mutex_);
-    if (auto* latest = dynamic_cast<DataPackage*>(data_buffer0_.get()))
+    auto* latest = dynamic_cast<DataPackage*>(data_buffer0_.get());
+    if (background_read_running_ && latest != nullptr)
     {
       data_package = std::make_unique<rtde_interface::DataPackage>(*latest);
     }
   }
-  // The buffers only exist once background reading has been started.
   if (data_package == nullptr)
   {
     URCL_LOG_ERROR("Background reading is not running, cannot get data package. Please either start background "
@@ -980,36 +957,30 @@ bool RTDEClient::getDataPackage(std::unique_ptr<rtde_interface::DataPackage>& da
   {
     return getDataPackage(*data_package, timeout);
   }
+  // reconnect_mutex_ is held by the background reader while it waits on the socket, so taking it
+  // here would fail whenever a read is in progress.
+  URCL_LOG_WARN("No DataPackage supplied; allocating one with the negotiated output layout.");
   std::unique_ptr<DataPackage> candidate;
   {
-    // Hold reconnect lock while allocating from preallocated_data_pkg_ to prevent race with reconnect.
-    std::unique_lock<std::mutex> lock(reconnect_mutex_, std::try_to_lock);
-    if (!lock.owns_lock())
+    // data_buffer0_ is kept after background reading stops, so check the flag rather than the buffer.
+    std::lock_guard<std::mutex> lock(read_mutex_);
+    auto* latest = dynamic_cast<DataPackage*>(data_buffer0_.get());
+    if (background_read_running_ && latest != nullptr)
     {
-      URCL_LOG_DEBUG("Cannot prepare RTDE output: communication setup is locked.");
-      return false;
+      candidate = std::make_unique<DataPackage>(*latest);
     }
-    if (reconnecting_)
-    {
-      URCL_LOG_DEBUG("Cannot prepare RTDE output while reconnecting.");
-      return false;
-    }
-    if (!background_read_running_)
-    {
-      URCL_LOG_ERROR("Cannot get RTDE output: background reading is not running.");
-      return false;
-    }
-    if (!preallocated_data_pkg_.isTyped())
-    {
-      URCL_LOG_ERROR("Cannot get RTDE output before recipe types are negotiated.");
-      return false;
-    }
-    ensureOutputLayout(candidate);
   }
+  if (candidate == nullptr)
+  {
+    URCL_LOG_ERROR("Background reading is not running, cannot get data package. Please either start background "
+                   "reading or use getDataPackageBlocking(...).");
+    return false;
+  }
+  // The reference overload repairs the layout if a reconnect retyped it since the copy, and handles
+  // waiting and cancellation.
   if (!getDataPackage(*candidate, timeout))
   {
-    URCL_LOG_DEBUG("Failed to get RTDE data package within the specified timeout.");
-    return false;  // The reference overload diagnoses the failure.
+    return false;
   }
   data_package = std::move(candidate);
   return true;
