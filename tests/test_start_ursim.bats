@@ -168,6 +168,77 @@ setup() {
   [ "$ROBOT_SERIES" = "polyscopex" ]
 }
 
+@test "polyscopex preview tag is accepted" {
+  test_input_handling -m ur7e -v 10.15.0-preview-1
+  [ "$ROBOT_MODEL" = "ur7e" ]
+  [ "$ROBOT_SERIES" = "polyscopex" ]
+  [ "$URSIM_VERSION" = "10.15.0-preview-1" ]
+}
+
+@test "extra container environment is forwarded" {
+  run main -m ur7e -v 10.15.0 -e CB_TYPE=CB7 -e TF_TYPE_CONTROLLER=TF_V2 -t
+  echo "$output"
+  [ $status -eq 0 ]
+  [[ "$output" == *"-e CB_TYPE=CB7"* ]]
+  [[ "$output" == *"-e TF_TYPE_CONTROLLER=TF_V2"* ]]
+  [[ "$output" == *"universalrobots/ursim_polyscopex:10.15.0"* ]]
+}
+
+@test "g-series model sets CB7 and tool flange V2 automatically" {
+  for model in ur10g-1750 ur17g-1300 ur18g-950; do
+    run main -m $model -v 10.15.0 -t
+    echo "$output"
+    [ $status -eq 0 ]
+    [[ "$output" == *"-e CB_TYPE=CB7"* ]]
+    [[ "$output" == *"-e TF_TYPE_CONTROLLER=TF_V2"* ]]
+  done
+}
+
+@test "g-series environment given with -e takes precedence" {
+  run main -m ur17g-1300 -v 10.15.0 -e CB_TYPE=CB5 -t
+  echo "$output"
+  [ $status -eq 0 ]
+  [[ "$output" == *"-e CB_TYPE=CB5"* ]]
+  [[ "$output" != *"CB_TYPE=CB7"* ]]
+  [[ "$output" == *"-e TF_TYPE_CONTROLLER=TF_V2"* ]]
+}
+
+@test "g-series short model names are expanded" {
+  for pair in ur10g:ur10g-1750 ur17g:ur17g-1300 ur18g:ur18g-950; do
+    for version in 10.15.0 latest; do
+      run test_input_handling -m "${pair%%:*}" -v "$version"
+      echo "$output"
+      [ $status -eq 0 ]
+      [[ "$output" == *"ROBOT_MODEL: ${pair#*:}"* ]]
+      [[ "$output" == *"ROBOT_SERIES: polyscopex"* ]]
+    done
+  done
+}
+
+@test "g-series short model name starts the full model" {
+  run main -m ur17g -v 10.15.0 -t
+  echo "$output"
+  [ $status -eq 0 ]
+  [[ "$output" == *"-e ROBOT_TYPE=UR17g-1300"* ]]
+  [[ "$output" == *"-e CB_TYPE=CB7"* ]]
+  [[ "$output" == *"-e TF_TYPE_CONTROLLER=TF_V2"* ]]
+}
+
+@test "non g-series model does not set CB7 and tool flange V2" {
+  run main -m ur7e -v 10.15.0 -t
+  echo "$output"
+  [ $status -eq 0 ]
+  [[ "$output" != *"CB_TYPE"* ]]
+  [[ "$output" != *"TF_TYPE_CONTROLLER"* ]]
+}
+
+@test "invalid extra container environment is rejected" {
+  run main -m ur7e -v 10.15.0 -e CB7 -t
+  echo "$output"
+  [ $status -eq 1 ]
+  [[ "$output" == *"expects KEY=VALUE"* ]]
+}
+
 @test "no arguments results in e-series ur5e" {
   test_input_handling
   [ "$ROBOT_MODEL" = "ur5e" ]
@@ -411,7 +482,7 @@ setup() {
   image=$(echo "$output" | tail -n1 | awk '{ print $NF }')
   [ "$image" == "registry.example.com/robots/custom-ursim:latest" ]
   [[ "$output" == *"--privileged"* ]]
-  [[ "$output" == *"ROBOT_TYPE=UR10G-1750"* ]]
+  [[ "$output" == *"ROBOT_TYPE=UR10g-1750"* ]]
 }
 
 @test "image override takes precedence over registry" {
@@ -503,7 +574,7 @@ setup() {
     echo "$output"
     [ $status -eq 0 ]
     model=$(echo "$output" | tail -n1 | grep -Po -- '-e ROBOT_TYPE=\S+' | cut -d '=' -f2)
-    [ "$model" == "${robot_model^^}" ]
+    [ "$model" == "UR${robot_model#ur}" ]
   done
 }
 
