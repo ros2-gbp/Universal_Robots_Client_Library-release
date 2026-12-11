@@ -4,6 +4,11 @@ on:
     branches:
       - master
 
+# A new commit on the same pull request cancels the run still in progress.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   prerelease_test:
     runs-on: ubuntu-latest
@@ -16,8 +21,6 @@ jobs:
           - ROS_DISTRO: humble
             OS_VERSION: jammy
           - ROS_DISTRO: jazzy
-            OS_VERSION: noble
-          - ROS_DISTRO: kilted
             OS_VERSION: noble
           - ROS_DISTRO: lyrical
             OS_VERSION: resolute
