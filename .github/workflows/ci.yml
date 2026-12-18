@@ -171,6 +171,12 @@ jobs:
             PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/polyscopex/10.15.0/ur17g-1300'
             POLYSCOPE_X_WITH_REMOTE_CONTROL: 'true'
             CITADEL_DB_FOLDER: 'tests/resources/dockerursim/citadelDB/10.15.0'
+          # The SPOC file makes the remote station active, so the robot is in remote control.
+          - ROBOT_MODEL: 'ur7e'
+            URSIM_VERSION: '10.16.0-preview-1'
+            PROGRAM_FOLDER: 'tests/resources/dockerursim/programs/polyscopex/10.16.0/ur7e'
+            POLYSCOPE_X_WITH_REMOTE_CONTROL: 'true'
+            SPOC_FILE: 'tests/resources/dockerursim/spoc.json'
 
     steps:
       - uses: actions/checkout@v7
@@ -180,13 +186,15 @@ jobs:
           if [ -n "$CITADEL_DB_FOLDER" ]; then
             CITADEL_DB_ARG="-c $CITADEL_DB_FOLDER"
           fi
-          scripts/start_ursim.sh -m $ROBOT_MODEL -v $URSIM_VERSION -p $PROGRAM_FOLDER $CITADEL_DB_ARG -d -f DISABLED
+          scripts/start_ursim.sh -m $ROBOT_MODEL -v $URSIM_VERSION -p $PROGRAM_FOLDER $CITADEL_DB_ARG -d -f DISABLED \
+            ${SPOC_FILE:+-a "-v $PWD/$SPOC_FILE:/ur/etc/urcontrol/spoc.json"}
         env:
           DOCKER_RUN_OPTS: --network ursim_net
           ROBOT_MODEL: ${{matrix.env.ROBOT_MODEL}}
           URSIM_VERSION: ${{matrix.env.URSIM_VERSION}}
           PROGRAM_FOLDER: ${{matrix.env.PROGRAM_FOLDER}}
           CITADEL_DB_FOLDER: ${{matrix.env.CITADEL_DB_FOLDER || ''}}
+          SPOC_FILE: ${{matrix.env.SPOC_FILE || ''}}
       - id: check_polyscopex
         run: |
           if [[ "${{matrix.env.URSIM_VERSION}}" == "10."* ]]; then
@@ -194,8 +202,6 @@ jobs:
           else
             echo "is_polyscopex=false" >> $GITHUB_OUTPUT
           fi
-      - name: setup chrome
-        uses: browser-actions/setup-chrome@v2
       - name: Download CMake build archive
         uses: actions/download-artifact@v8
         with:
@@ -204,21 +210,49 @@ jobs:
         run: tar -xzf build.tar.gz
       - name: Create folder for test artifacts
         run: mkdir -p test_artifacts/screenshots
-      - name: Wait for robot to boot
-        if: ${{ matrix.env.URSIM_VERSION != '10.7.0' }}
-        run: scripts/wait_robot_booted.py 192.168.56.101
-      - name: Access PolyScope
-        if: ${{ steps.check_polyscopex.outputs.is_polyscopex  == 'true' }}
-        run: chrome --no-sandbox --disable-settuid-sandbox --headless=new 192.168.56.101 &
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.x'
       - name: Install Python dependencies
         run: pip install pandas lxml
-      - name: Install Playwright for PolyScope X screenshots
+      - name: Install Playwright for the PolyScope X frontend
         if: ${{ steps.check_polyscopex.outputs.is_polyscopex == 'true' }}
         run: pip install playwright && playwright install chromium
+      - name: Wait for robot to boot
+        if: ${{ matrix.env.URSIM_VERSION != '10.7.0' }}
+        run: scripts/wait_robot_booted.py 192.168.56.101
+      # Keeps the PolyScope X frontend open during the tests. Screenshots of failed tests show this
+      # frontend session. See tests/resources/polyscopex_frontend.py.
+      - name: Open PolyScope X frontend
+        if: ${{ steps.check_polyscopex.outputs.is_polyscopex  == 'true' }}
+        run: |
+          mkdir -p test_artifacts/polyscopex_frontend
+          log=test_artifacts/polyscopex_frontend/frontend.log
+          nohup python3 tests/resources/polyscopex_frontend.py http://192.168.56.101 test_artifacts/polyscopex_frontend \
+            > "$log" 2>&1 &
+          pid=$!
+          # The script tries to open the URL for up to 120 s, then waits 20 s for the frontend to render.
+          for _ in $(seq 1 180); do
+            if grep -q "PolyScope X frontend is open" "$log"; then
+              break
+            fi
+            if ! kill -0 "$pid" 2>/dev/null; then
+              echo "The PolyScope X frontend script stopped"
+              cat "$log"
+              exit 1
+            fi
+            sleep 1
+          done
+          cat "$log"
+          if ! grep -q "PolyScope X frontend is open" "$log"; then
+            echo "The PolyScope X frontend did not open within 180 s"
+            exit 1
+          fi
+          # Make sure that screenshots of failed tests show this session and not a new browser.
+          python3 tests/resources/polyscopex_screenshot.py http://192.168.56.101 \
+            test_artifacts/polyscopex_frontend/screenshot_check.png 0 | tee /dev/stderr \
+            | grep -q "Took the screenshot of the open frontend session"
       - name: test
         id: test
         run: cd build && ctest --output-on-failure --output-junit junit.xml
